@@ -1,10 +1,12 @@
+mod annotate;
 mod capture;
 mod clipboard;
+mod hotkeys;
+mod output;
+mod selection;
+mod settings;
 
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{Code, HotKey, Modifiers},
-};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tao::{
     event::{Event, StartCause},
     event_loop::{ControlFlow, EventLoopBuilder},
@@ -21,23 +23,53 @@ enum AppEvent {
 }
 
 fn main() {
-    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
-    let proxy = event_loop.create_proxy();
-
-    let capture_item = MenuItem::new("Capture Full Screen", true, None);
-    let quit_item = MenuItem::new("Quit Snapr", true, None);
-    let capture_id = capture_item.id().clone();
-    let quit_id = quit_item.id().clone();
-
-    let menu = Menu::new();
-    if let Err(error) =
-        menu.append_items(&[&capture_item, &PredefinedMenuItem::separator(), &quit_item])
-    {
-        eprintln!("Could not create Snapr menu: {error}");
+    let arguments: Vec<_> = std::env::args().collect();
+    if arguments.iter().any(|argument| argument == "--select-area") {
+        if let Err(error) = selection::run() {
+            eprintln!("Area selection failed: {error}");
+        }
+        return;
+    }
+    if arguments.iter().any(|argument| argument == "--settings") {
+        if let Err(error) = settings::run_settings_window() {
+            eprintln!("Could not open settings: {error}");
+        }
         return;
     }
 
-    let hotkey = HotKey::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyF);
+    run_tray_app();
+}
+
+fn run_tray_app() {
+    let preferences = settings::Settings::load();
+    let area_hotkey = hotkeys::parse_ctrl_shift_hotkey(&preferences.area_hotkey)
+        .unwrap_or_else(|| hotkeys::parse_ctrl_shift_hotkey("Ctrl+Shift+X").unwrap());
+    let full_screen_hotkey = hotkeys::parse_ctrl_shift_hotkey(&preferences.full_screen_hotkey)
+        .unwrap_or_else(|| hotkeys::parse_ctrl_shift_hotkey("Ctrl+Shift+F").unwrap());
+
+    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let area_item = MenuItem::new("Capture Selected Area", true, None);
+    let full_screen_item = MenuItem::new("Capture Full Screen", true, None);
+    let settings_item = MenuItem::new("Settings…", true, None);
+    let quit_item = MenuItem::new("Quit Snapr", true, None);
+    let area_id = area_item.id().clone();
+    let full_screen_id = full_screen_item.id().clone();
+    let settings_id = settings_item.id().clone();
+    let quit_id = quit_item.id().clone();
+
+    let menu = Menu::new();
+    if let Err(error) = menu.append_items(&[
+        &area_item,
+        &full_screen_item,
+        &PredefinedMenuItem::separator(),
+        &settings_item,
+        &quit_item,
+    ]) {
+        eprintln!("Could not create Snapr menu: {error}");
+        return;
+    }
 
     let mut tray = None;
     let mut hotkey_manager = None;
@@ -57,8 +89,8 @@ fn main() {
                 };
 
                 match TrayIconBuilder::new()
-                    .with_menu(Box::new(menu))
-                    .with_tooltip("Snapr — Ctrl+Shift+F to capture")
+                    .with_menu(Box::new(menu.clone()))
+                    .with_tooltip("Snapr — Ctrl+Shift+X to select an area")
                     .with_icon(icon)
                     .build()
                 {
@@ -81,30 +113,50 @@ fn main() {
                 }));
 
                 match GlobalHotKeyManager::new() {
-                    Ok(manager) => match manager.register(hotkey) {
-                        Ok(()) => hotkey_manager = Some(manager),
-                        Err(error) => {
-                            eprintln!("Could not register Ctrl+Shift+F: {error}");
-                            hotkey_manager = Some(manager);
+                    Ok(manager) => {
+                        if let Err(error) = manager.register(area_hotkey) {
+                            eprintln!("Could not register {}: {error}", preferences.area_hotkey);
                         }
-                    },
+                        if let Err(error) = manager.register(full_screen_hotkey) {
+                            eprintln!(
+                                "Could not register {}: {error}",
+                                preferences.full_screen_hotkey
+                            );
+                        }
+                        hotkey_manager = Some(manager);
+                    }
                     Err(error) => eprintln!("Could not start global hotkeys: {error}"),
                 }
 
-                println!("Snapr is running in the system tray. Press Ctrl+Shift+F to capture.");
+                println!(
+                    "Snapr is running in the system tray. {} selects an area; {} captures all screens.",
+                    preferences.area_hotkey, preferences.full_screen_hotkey
+                );
             }
             Event::UserEvent(AppEvent::Hotkey(event))
-                if event.id == hotkey.id() && event.state == HotKeyState::Pressed =>
+                if event.state == HotKeyState::Pressed && event.id == area_hotkey.id() =>
+            {
+                launch_child("--select-area");
+            }
+            Event::UserEvent(AppEvent::Hotkey(event))
+                if event.state == HotKeyState::Pressed && event.id == full_screen_hotkey.id() =>
             {
                 capture_and_copy();
             }
-            Event::UserEvent(AppEvent::Menu(event)) if event.id == capture_id => {
+            Event::UserEvent(AppEvent::Menu(event)) if event.id == area_id => {
+                launch_child("--select-area");
+            }
+            Event::UserEvent(AppEvent::Menu(event)) if event.id == full_screen_id => {
                 capture_and_copy();
+            }
+            Event::UserEvent(AppEvent::Menu(event)) if event.id == settings_id => {
+                launch_child("--settings");
             }
             Event::UserEvent(AppEvent::Menu(event)) if event.id == quit_id => {
                 MenuEvent::set_event_handler(None);
                 if let Some(manager) = hotkey_manager.take() {
-                    let _ = manager.unregister(hotkey);
+                    let _ = manager.unregister(area_hotkey);
+                    let _ = manager.unregister(full_screen_hotkey);
                 }
                 tray.take();
                 *control_flow = ControlFlow::Exit;
@@ -112,6 +164,22 @@ fn main() {
             _ => {}
         }
     });
+}
+
+fn launch_child(argument: &str) {
+    let result = std::env::current_exe()
+        .map_err(|error| error.to_string())
+        .and_then(|executable| {
+            std::process::Command::new(executable)
+                .arg(argument)
+                .spawn()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+
+    if let Err(error) = result {
+        eprintln!("Could not launch Snapr window: {error}");
+    }
 }
 
 fn capture_and_copy() {

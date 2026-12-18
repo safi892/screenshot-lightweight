@@ -1,1 +1,11 @@
-/target
+/target/
+
+# macOS and Windows filesystem artifacts
+.DS_Store
+Thumbs.db
+
+# Local editor files
+.idea/
+.vscode/
+*.swp
+*.swo
