@@ -13,8 +13,8 @@ use crate::{
 
 pub fn run() -> eframe::Result {
     let capture_started = Instant::now();
-    let screenshot = match capture::capture_primary_monitor() {
-        Ok(screenshot) => screenshot,
+    let (screenshot, overlay_geometry) = match capture::capture_primary_monitor() {
+        Ok(capture) => capture,
         Err(error) => {
             eprintln!("Could not capture screen for area selection: {error}");
             return Ok(());
@@ -27,23 +27,78 @@ pub fn run() -> eframe::Result {
         screenshot.height()
     );
 
+    let window_bounds = capture::primary_monitor_window_bounds(&screenshot);
+    run_editor(
+        screenshot,
+        EditorMode::Selecting,
+        window_bounds,
+        overlay_geometry,
+    )
+}
+
+pub fn run_full_screen_editor() -> eframe::Result {
+    let capture_started = Instant::now();
+    let screenshot = match capture::capture_desktop() {
+        Ok(screenshot) => screenshot,
+        Err(error) => {
+            eprintln!("Could not capture desktop for editing: {error}");
+            return Ok(());
+        }
+    };
+    eprintln!(
+        "[SNAPR-PERF-20261218] desktop capture: {} ms ({}x{})",
+        capture_started.elapsed().as_millis(),
+        screenshot.width(),
+        screenshot.height()
+    );
+    let overlay_geometry = match capture::primary_monitor_overlay_geometry() {
+        Ok(geometry) => geometry,
+        Err(error) => {
+            eprintln!("Could not determine overlay display size: {error}");
+            return Ok(());
+        }
+    };
+
+    run_editor(
+        screenshot,
+        EditorMode::Editing,
+        Vec::new(),
+        overlay_geometry,
+    )
+}
+
+fn run_editor(
+    image: RgbaImage,
+    mode: EditorMode,
+    window_bounds: Vec<capture::WindowBounds>,
+    overlay_geometry: capture::OverlayGeometry,
+) -> eframe::Result {
     let window_started = Instant::now();
+    let viewport = egui::ViewportBuilder::default()
+        .with_fullscreen(false)
+        .with_position(Pos2::new(overlay_geometry.x, overlay_geometry.y))
+        .with_inner_size(Vec2::new(overlay_geometry.width, overlay_geometry.height))
+        .with_decorations(false)
+        .with_resizable(false)
+        .with_window_level(egui::WindowLevel::AlwaysOnTop);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_fullscreen(true)
-            .with_decorations(false)
-            .with_resizable(false)
-            .with_window_level(egui::WindowLevel::AlwaysOnTop),
+        viewport,
         ..Default::default()
+    };
+    let title = match mode {
+        EditorMode::Selecting => "Snapr — Select Area",
+        EditorMode::Editing => "Snapr Editor",
     };
 
     eframe::run_native(
-        "Snapr — Select Area",
+        title,
         options,
         Box::new(move |creation_context| {
             Ok(Box::new(SnaprEditor::new(
                 creation_context,
-                screenshot,
+                image,
+                mode,
+                window_bounds,
                 window_started,
             )))
         }),
@@ -56,11 +111,19 @@ enum EditorMode {
     Editing,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapMode {
+    Window,
+    Region,
+}
+
 struct SnaprEditor {
     image: RgbaImage,
     texture: TextureHandle,
+    window_bounds: Vec<capture::WindowBounds>,
     settings: Settings,
     mode: EditorMode,
+    snap_mode: SnapMode,
     selection_start: Option<Pos2>,
     selection_current: Option<Pos2>,
     tool: Tool,
@@ -79,6 +142,8 @@ impl SnaprEditor {
     fn new(
         creation_context: &eframe::CreationContext<'_>,
         image: RgbaImage,
+        mode: EditorMode,
+        window_bounds: Vec<capture::WindowBounds>,
         startup_started: Instant,
     ) -> Self {
         let settings = Settings::load();
@@ -93,8 +158,10 @@ impl SnaprEditor {
             stroke_width: settings.stroke_width,
             image,
             texture,
+            window_bounds,
             settings,
-            mode: EditorMode::Selecting,
+            mode,
+            snap_mode: SnapMode::Window,
             selection_start: None,
             selection_current: None,
             tool: Tool::Arrow,
@@ -102,7 +169,12 @@ impl SnaprEditor {
             draft: None,
             undo: Vec::new(),
             redo: Vec::new(),
-            status: "Drag to select an area".to_owned(),
+            status: match mode {
+                EditorMode::Selecting => "Drag to select an area".to_owned(),
+                EditorMode::Editing => {
+                    "Full screen captured. Add annotations, then copy or save.".to_owned()
+                }
+            },
             startup_started,
             first_frame_logged: false,
         }
@@ -115,6 +187,22 @@ impl SnaprEditor {
         }
 
         let screen_rect = ui.max_rect();
+        if context.input(|input| input.key_pressed(egui::Key::Tab)) {
+            self.snap_mode = match self.snap_mode {
+                SnapMode::Window => SnapMode::Region,
+                SnapMode::Region => SnapMode::Window,
+            };
+        }
+        if context.input(|input| input.key_pressed(egui::Key::F)) {
+            self.finish_selection(
+                screen_rect,
+                screen_rect,
+                context,
+                "Full screen captured. Add annotations, then copy or save.",
+            );
+            return;
+        }
+
         let response = ui.allocate_rect(screen_rect, Sense::click_and_drag());
         let painter = ui.painter_at(screen_rect);
         painter.image(
@@ -123,6 +211,27 @@ impl SnaprEditor {
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
+
+        let hovered_window = (self.snap_mode == SnapMode::Window)
+            .then(|| response.hover_pos())
+            .flatten()
+            .and_then(|position| {
+                let point = screen_to_image(position, screen_rect, &self.image);
+                self.window_bounds
+                    .iter()
+                    .find(|bounds| {
+                        point[0] >= bounds.x
+                            && point[0] <= bounds.x + bounds.width
+                            && point[1] >= bounds.y
+                            && point[1] <= bounds.y + bounds.height
+                    })
+                    .map(|bounds| {
+                        (
+                            window_bounds_to_screen(bounds, screen_rect, &self.image),
+                            bounds.label.clone(),
+                        )
+                    })
+            });
 
         if response.drag_started() {
             self.selection_start = response.interact_pointer_pos();
@@ -141,7 +250,22 @@ impl SnaprEditor {
             let height = (selection.height() * scale_y).round() as u32;
             draw_dimension_label(&painter, selection, width, height);
         } else {
-            draw_instruction(&painter, screen_rect);
+            draw_instruction(&painter, screen_rect, self.snap_mode);
+            if let Some((window_rect, label)) = &hovered_window {
+                draw_window_highlight(&painter, *window_rect, label);
+            }
+        }
+
+        if response.clicked()
+            && let Some((window_rect, _)) = hovered_window
+        {
+            self.finish_selection(
+                screen_rect,
+                window_rect,
+                context,
+                "Window selected. Add annotations, then copy or save.",
+            );
+            return;
         }
 
         if response.drag_stopped() {
@@ -149,29 +273,32 @@ impl SnaprEditor {
                 self.selection_current = Some(end);
             }
             if let (Some(start), Some(end)) = (self.selection_start, self.selection_current) {
-                if let Some(crop) =
-                    crop_selection(&self.image, screen_rect, Rect::from_two_pos(start, end))
-                {
-                    self.image = crop;
-                    self.texture = load_texture(context, &self.image);
-                    self.mode = EditorMode::Editing;
-                    self.status = "Area selected. Add annotations, then copy or save.".to_owned();
-                    context.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                    context.send_viewport_cmd(egui::ViewportCommand::Decorations(true));
-                    context.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-                        egui::WindowLevel::Normal,
-                    ));
-                    context.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-                        1120.0, 780.0,
-                    )));
-                    context
-                        .send_viewport_cmd(egui::ViewportCommand::Title("Snapr Editor".to_owned()));
-                } else {
-                    self.status = "Selection was too small; drag a larger area.".to_owned();
-                }
+                self.finish_selection(
+                    screen_rect,
+                    Rect::from_two_pos(start, end),
+                    context,
+                    "Area selected. Add annotations, then copy or save.",
+                );
             }
             self.selection_start = None;
             self.selection_current = None;
+        }
+    }
+
+    fn finish_selection(
+        &mut self,
+        screen_rect: Rect,
+        selection: Rect,
+        context: &egui::Context,
+        status: &str,
+    ) {
+        if let Some(crop) = crop_selection(&self.image, screen_rect, selection) {
+            self.image = crop;
+            self.texture = load_texture(context, &self.image);
+            self.mode = EditorMode::Editing;
+            self.status = status.to_owned();
+        } else {
+            self.status = "Selection was too small; click a window or drag an area.".to_owned();
         }
     }
 
@@ -461,6 +588,26 @@ fn screen_to_image(position: Pos2, image_rect: Rect, image: &RgbaImage) -> [f32;
     ]
 }
 
+fn window_bounds_to_screen(
+    bounds: &capture::WindowBounds,
+    screen_rect: Rect,
+    image: &RgbaImage,
+) -> Rect {
+    let scale_x = screen_rect.width() / image.width() as f32;
+    let scale_y = screen_rect.height() / image.height() as f32;
+    Rect::from_min_max(
+        Pos2::new(
+            screen_rect.min.x + bounds.x * scale_x,
+            screen_rect.min.y + bounds.y * scale_y,
+        ),
+        Pos2::new(
+            screen_rect.min.x + (bounds.x + bounds.width) * scale_x,
+            screen_rect.min.y + (bounds.y + bounds.height) * scale_y,
+        ),
+    )
+    .intersect(screen_rect)
+}
+
 fn fitted_size(image_width: f32, image_height: f32, available: Vec2) -> Vec2 {
     let scale = (available.x / image_width)
         .min(available.y / image_height)
@@ -478,15 +625,60 @@ fn launch_settings_window() {
     }
 }
 
-fn draw_instruction(painter: &egui::Painter, screen_rect: Rect) {
-    let label_rect =
-        Rect::from_min_size(screen_rect.min + Vec2::splat(16.0), Vec2::new(230.0, 36.0));
-    painter.rect_filled(label_rect, 6.0, Color32::from_black_alpha(190));
+fn draw_instruction(painter: &egui::Painter, screen_rect: Rect, snap_mode: SnapMode) {
+    let size = Vec2::new(520.0, 64.0);
+    let label_rect = Rect::from_min_size(
+        Pos2::new(
+            screen_rect.center().x - size.x / 2.0,
+            screen_rect.max.y - size.y - 24.0,
+        ),
+        size,
+    );
+    painter.rect_filled(label_rect, 8.0, Color32::from_black_alpha(210));
+    painter.text(
+        Pos2::new(label_rect.center().x, label_rect.min.y + 19.0),
+        Align2::CENTER_CENTER,
+        "Click a window · Drag custom area · F for full screen",
+        FontId::proportional(15.0),
+        Color32::WHITE,
+    );
+    let mode_label = match snap_mode {
+        SnapMode::Window => "Snap mode: WINDOW (Tab to switch)",
+        SnapMode::Region => "Snap mode: REGION (Tab to switch)",
+    };
+    let mode_color = match snap_mode {
+        SnapMode::Window => Color32::from_rgb(112, 220, 150),
+        SnapMode::Region => Color32::from_rgb(255, 210, 115),
+    };
+    painter.text(
+        Pos2::new(label_rect.center().x, label_rect.min.y + 45.0),
+        Align2::CENTER_CENTER,
+        mode_label,
+        FontId::proportional(14.0),
+        mode_color,
+    );
+}
+
+fn draw_window_highlight(painter: &egui::Painter, rect: Rect, label: &str) {
+    painter.rect_stroke(
+        rect,
+        5.0,
+        Stroke::new(3.0, Color32::from_rgb(75, 185, 255)),
+        StrokeKind::Inside,
+    );
+
+    let label: String = label.chars().take(48).collect();
+    let label_width = (label.chars().count() as f32 * 7.5 + 18.0)
+        .clamp(80.0, 360.0)
+        .min(rect.width());
+    let label_height = 26.0_f32.min(rect.height());
+    let label_rect = Rect::from_min_size(rect.min, Vec2::new(label_width, label_height));
+    painter.rect_filled(label_rect, 4.0, Color32::from_black_alpha(210));
     painter.text(
         label_rect.center(),
         Align2::CENTER_CENTER,
-        "Drag to select · Esc to cancel",
-        FontId::proportional(15.0),
+        label,
+        FontId::proportional(13.0),
         Color32::WHITE,
     );
 }
@@ -570,7 +762,8 @@ fn crop_selection(image: &RgbaImage, image_rect: Rect, selection: Rect) -> Optio
 
 #[cfg(test)]
 mod tests {
-    use super::{crop_selection, fitted_size, texture_preview};
+    use super::{crop_selection, fitted_size, texture_preview, window_bounds_to_screen};
+    use crate::capture::WindowBounds;
     use eframe::egui::{Pos2, Rect, Vec2};
     use image::{Rgba, RgbaImage};
 
@@ -616,6 +809,26 @@ mod tests {
         assert_eq!(preview.dimensions(), (2048, 2));
         assert_eq!(preview.get_pixel(1, 0), &Rgba([2, 0, 0, 255]));
         assert_eq!(preview.get_pixel(2047, 1), &Rgba([254, 2, 0, 255]));
+    }
+
+    #[test]
+    fn window_bounds_map_from_image_pixels_to_overlay_coordinates() {
+        let image = RgbaImage::new(2000, 1000);
+        let screen = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(1000.0, 500.0));
+        let bounds = WindowBounds {
+            x: 200.0,
+            y: 100.0,
+            width: 800.0,
+            height: 400.0,
+            label: "Browser".to_owned(),
+        };
+
+        let rect = window_bounds_to_screen(&bounds, screen, &image);
+
+        assert_eq!(
+            rect,
+            Rect::from_min_max(Pos2::new(110.0, 70.0), Pos2::new(510.0, 270.0))
+        );
     }
 
     #[test]

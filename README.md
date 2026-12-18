@@ -1,12 +1,12 @@
 # Snapr
 
-Snapr is a lightweight screenshot and annotation utility for Windows and Linux, written in Rust. The current implementation covers the first capture-and-edit workflow: select a screen region, mark it up, then copy or save the result.
+Snapr is a lightweight screenshot and annotation utility written in Rust. Capture a screen region or the full desktop, mark it up, then copy or save the result.
 
 ## Features
 
 - System tray actions for **Capture Selected Area**, **Capture Full Screen**, **Settings**, and **Quit Snapr**.
-- `Ctrl+Shift+X` opens a frozen screenshot of the primary monitor. Drag to select an area; press `Esc` to cancel.
-- `Ctrl+Shift+F` captures all detected monitors and copies the combined desktop image to the clipboard.
+- `Ctrl+Shift+X` opens a frozen screenshot of the primary monitor. In **WINDOW** mode, hover to highlight a window and click to capture it. Press `Tab` to switch to **REGION** mode, drag a custom area, or press `F` for the full screen; `Esc` cancels.
+- `Ctrl+Shift+F` captures all detected monitors and opens the combined desktop image in the editor.
 - Editor tools: arrow, line, rectangle, ellipse, and freehand pencil.
 - Configurable annotation color and stroke width; undo and redo.
 - Copy the annotated image to the clipboard or save it as PNG/JPEG.
@@ -38,8 +38,8 @@ cargo run
 
 The first run may take a while because Cargo downloads and compiles dependencies. Snapr then stays open in the system tray.
 
-1. Choose **Capture Selected Area** or press `Ctrl+Shift+X`.
-2. Drag across the frozen screenshot of the primary monitor and release the mouse.
+1. Choose **Capture Selected Area** / `Ctrl+Shift+X` to select a region, or **Capture Full Screen** / `Ctrl+Shift+F` to edit the combined desktop capture directly.
+2. For a selected-area capture, click a highlighted window in **WINDOW** mode, or switch to **REGION** with `Tab` and drag a custom area. Press `F` to capture the full screen.
 3. Add annotations in the editor. Use **Undo**/**Redo** or `Ctrl+Z`/`Ctrl+Shift+Z` while editing.
 4. Choose **Copy** (`Ctrl+C`) or **Save…** (`Ctrl+S`). Save opens a file dialog for PNG or JPEG.
 5. Press `Esc` or choose **Close** to close the editor. Choose **Quit Snapr** in the tray menu or press `Ctrl+C` in the terminal to stop Snapr.

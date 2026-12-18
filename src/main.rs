@@ -30,6 +30,15 @@ fn main() {
         }
         return;
     }
+    if arguments
+        .iter()
+        .any(|argument| argument == "--edit-full-screen")
+    {
+        if let Err(error) = selection::run_full_screen_editor() {
+            eprintln!("Full-screen editor failed: {error}");
+        }
+        return;
+    }
     if arguments.iter().any(|argument| argument == "--settings") {
         if let Err(error) = settings::run_settings_window() {
             eprintln!("Could not open settings: {error}");
@@ -141,13 +150,13 @@ fn run_tray_app() {
             Event::UserEvent(AppEvent::Hotkey(event))
                 if event.state == HotKeyState::Pressed && event.id == full_screen_hotkey.id() =>
             {
-                capture_and_copy();
+                launch_child("--edit-full-screen");
             }
             Event::UserEvent(AppEvent::Menu(event)) if event.id == area_id => {
                 launch_child("--select-area");
             }
             Event::UserEvent(AppEvent::Menu(event)) if event.id == full_screen_id => {
-                capture_and_copy();
+                launch_child("--edit-full-screen");
             }
             Event::UserEvent(AppEvent::Menu(event)) if event.id == settings_id => {
                 launch_child("--settings");
@@ -179,16 +188,6 @@ fn launch_child(argument: &str) {
 
     if let Err(error) = result {
         eprintln!("Could not launch Snapr window: {error}");
-    }
-}
-
-fn capture_and_copy() {
-    match capture::capture_desktop().and_then(|image| {
-        clipboard::copy_image(&image)?;
-        Ok((image.width(), image.height()))
-    }) {
-        Ok((width, height)) => println!("Copied {width}×{height} screenshot to clipboard"),
-        Err(error) => eprintln!("Screenshot failed: {error}"),
     }
 }
 
